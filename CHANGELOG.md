@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.1 (2026-12-02)
+
+Awkward command-line values now end in one clear line instead of a traceback, a hang or a wrong verdict.
+
+- Usage errors exit `1`, as the README always said. argparse's default was `2`, the same code as
+  "NOT READY", so a script could not tell a typo from a server that is not ready.
+- `--need` must be 1 to 2,000,000 (0 silently meant "default"; a huge value built a giant prompt and hung).
+  `--overflow-max` must be 0 or more. An empty `--model` is an error.
+- A server URL must be `http(s)://host[:port]` with a valid port (`ftp://`, `http://`, port 99999 were
+  all probed and reported as "lists no models").
+- A server that does not answer at all now reports `cannot reach <url>: <reason>`, not "lists no
+  models; pass --model".
+- `proxy --listen` rejects a bad port, and a port already in use is a one-line error. An unwritable
+  `--log` or `--save-bodies` fails at start-up; before, the proxy ran and every call printed a traceback
+  and the log line was lost.
+- `tests/test_arguments.py` (22 tests); total 25 -> 47.
+
 ## 0.1.0 (2026-11-24)
 
 First release.

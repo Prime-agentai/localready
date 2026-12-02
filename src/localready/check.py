@@ -70,6 +70,9 @@ def run(base_url: str, model: str | None, harnesses: list[Harness], *, quick: bo
         progress: Callable[[str], None] = lambda _m: None) -> Report:
     client = Client(base_url, api_key=api_key)
     progress("discovering engine")
+    reach = client.get("/v1/models")
+    if reach.status == 0:  # no HTTP answer at all: say so, instead of blaming the model list
+        raise RuntimeError(f"cannot reach {client.base}: {reach.error}")
     engine = discover(client, model)
     if model is None:
         if not engine.models:

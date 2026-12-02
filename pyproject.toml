@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localready"
-version = "0.1.0"
+version = "0.1.1"
 description = "Is your local model server ready to drive Claude Code, Codex or OpenCode? Probes the exact wire dialect the agent speaks, catches silent context truncation, measures agent-sized prefill and prefix caching, and prints the fix for llama.cpp, Ollama, LM Studio and vLLM. Zero dependencies."
 readme = "README.md"
 license = { text = "MIT" }

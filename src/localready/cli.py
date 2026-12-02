@@ -6,8 +6,11 @@ import argparse
 import json
 import signal
 import sys
+import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
+from typing import NoReturn
 
 from . import __version__
 from .check import Report, env_lines, run
@@ -30,6 +33,65 @@ def scan() -> list[tuple[str, str, list[str]]]:
             ids = [str(m.get("id")) for m in data if isinstance(m, dict)] if isinstance(data, list) else []
             found.append((label, url, ids))
     return found
+
+
+MAX_NEED = 2_000_000  # tokens; Claude Code's largest window is 1M, a bigger fit probe is a typo
+
+
+class _Parser(argparse.ArgumentParser):
+    """Usage errors exit 1: exit 2 means "not ready" for `check` and scripts rely on telling them apart."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _int_in(low: int, high: int | None, what: str) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        try:
+            n = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{what} must be a whole number, got {text!r}") from None
+        if n < low or (high is not None and n > high):
+            span = f"at least {low:,}" if high is None else f"between {low:,} and {high:,}"
+            raise argparse.ArgumentTypeError(f"{what} must be {span}, got {n:,}")
+        return n
+    return parse
+
+
+def _server_url(text: str) -> str:
+    """Normalise and validate a server base URL (http/https, a host, a valid port)."""
+    raw = text.strip()
+    if not raw:
+        raise argparse.ArgumentTypeError("server URL is empty")
+    url = raw if "://" in raw else f"http://{raw}"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid server URL {text!r}: {exc}") from None
+    if parts.scheme not in ("http", "https"):
+        raise argparse.ArgumentTypeError(f"server URL must be http:// or https://, got {text!r}")
+    if not parts.hostname:
+        raise argparse.ArgumentTypeError(f"server URL has no host: {text!r}")
+    if port == 0:
+        raise argparse.ArgumentTypeError(f"server URL has port 0: {text!r}")
+    return url
+
+
+def _listen_addr(text: str) -> str:
+    """``host:port`` (or just ``port``) with a port in 0-65535."""
+    host, _, port = text.rpartition(":")
+    if not port.isdigit() or not 0 <= int(port) <= 65535:
+        raise argparse.ArgumentTypeError(f"--listen must be host:port or a port number (0-65535), got {text!r}")
+    return text
+
+
+def _model_id(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("model id is empty")
+    return text
 
 
 def _target(url: str | None) -> str:
@@ -95,8 +157,24 @@ def cmd_scan(_a: argparse.Namespace) -> int:
 
 def cmd_proxy(a: argparse.Namespace) -> int:
     log = Path(a.log) if a.log else None
-    rec = Recorder(log, sys.stdout, Path(a.save_bodies) if a.save_bodies else None)
-    server = serve(a.listen, _target(a.upstream), rec)
+    if log is not None:  # fail now, not on the first model call (which would log a traceback and drop the line)
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.open("a", encoding="utf-8").close()
+        except OSError as exc:
+            raise RuntimeError(f"cannot write --log {log}: {exc.strerror or exc}") from None
+    save = Path(a.save_bodies) if a.save_bodies else None
+    if save is not None:
+        try:
+            save.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"cannot create --save-bodies {save}: {exc.strerror or exc}") from None
+    rec = Recorder(log, sys.stdout, save)
+    upstream = _target(a.upstream)
+    try:
+        server = serve(a.listen, upstream, rec)
+    except OSError as exc:
+        raise RuntimeError(f"cannot listen on {a.listen}: {exc.strerror or exc}") from None
     host, port = str(server.server_address[0]), int(server.server_address[1])
     print(f"localready proxy: http://{host}:{port} -> {a.upstream or 'auto'}\n"
           f"  Claude Code:  ANTHROPIC_BASE_URL=http://{host}:{port} claude\n"
@@ -118,14 +196,15 @@ def cmd_proxy(a: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="localready",
+    p = _Parser(prog="localready",
                                 description="Is your local model server ready to drive a coding agent?")
     p.add_argument("--version", action="version", version=f"localready {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("url", nargs="?", help="server base URL (default: scan the usual local ports)")
-        sp.add_argument("--model", "-m", help="model id (default: the first one the server lists)")
+        sp.add_argument("url", nargs="?", type=_server_url,
+                        help="server base URL (default: scan the usual local ports)")
+        sp.add_argument("--model", "-m", type=_model_id, help="model id (default: the first one the server lists)")
         sp.add_argument("--harness", "-H", action="append", default=None,
                         help="claude-code, codex, openai-chat (opencode/aider/cline), or all; repeatable "
                              "(default: claude-code)")
@@ -134,9 +213,9 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("check", help="probe wire conformance, context window and speed; print verdict and setup")
     common(c)
     c.add_argument("--quick", action="store_true", help="wire probes only: skip the context and speed probes")
-    c.add_argument("--need", type=int, help="prompt size in tokens for the fit probe (default: the harness's "
+    c.add_argument("--need", type=_int_in(1, MAX_NEED, "--need"), help="prompt size in tokens for the fit probe (default: the harness's "
                                             "measured first request, 11,876 for Claude Code)")
-    c.add_argument("--overflow-max", type=int, default=65536,
+    c.add_argument("--overflow-max", type=_int_in(0, None, "--overflow-max"), default=65536,
                    help="only run the overflow probe when the declared window is at most this many tokens "
                         "(default 65536; a silently truncating server would otherwise cost a full prefill)")
     c.add_argument("--json", action="store_true", help="machine-readable report")
@@ -150,8 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_scan)
 
     x = sub.add_parser("proxy", help="recording proxy: per-call tokens, cache reuse, prefix breaks, errors")
-    x.add_argument("upstream", nargs="?", help="server base URL (default: scan the usual local ports)")
-    x.add_argument("--listen", default="127.0.0.1:8787", help="host:port to listen on (default 127.0.0.1:8787)")
+    x.add_argument("upstream", nargs="?", type=_server_url,
+                   help="server base URL (default: scan the usual local ports)")
+    x.add_argument("--listen", type=_listen_addr, default="127.0.0.1:8787", help="host:port to listen on (default 127.0.0.1:8787)")
     x.add_argument("--log", help="append one JSON line per model call to this file")
     x.add_argument("--save-bodies", metavar="DIR", help="also save each request body as JSON (contains your prompts)")
     x.set_defaults(func=cmd_proxy)
