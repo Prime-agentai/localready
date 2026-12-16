@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import load, wire
-from .client import Client
+from .client import DEFAULT_API_KEY, Client, Reply
 from .engines import discover
 from .harness import CLAUDE_CODE, CODEX, OPENAI_CHAT, Harness
 from .model import EngineInfo, Finding, Speed, Status
@@ -65,18 +65,38 @@ PROBES: dict[str, Callable[[Client, str, EngineInfo], list[Finding]]] = {
 }
 
 
+def _no_models(base: str, reach: Reply, engine: str) -> str:
+    """Say why there is no model list to pick from, instead of blaming an empty list for every cause."""
+    if not reach.ok:
+        return (f"GET /v1/models on {base} answered HTTP {reach.status} ({reach.error}): this does not look like an "
+                "OpenAI-compatible model server. Check the port and pass the base URL only "
+                "(e.g. http://127.0.0.1:8080), or pass --model if the server has no model list")
+    data = reach.body.get("data") if isinstance(reach.body, dict) else None
+    if not isinstance(data, list):
+        seen = " ".join(reach.text.split())[:60]
+        return (f"GET /v1/models on {base} returned something that is not a model list ({seen!r}): wrong port or "
+                "URL? A coding-agent model server answers with JSON {\"data\": [...]}")
+    if engine == "ollama":
+        return f"Ollama at {base} has no models yet; `ollama pull <model>` first (or pass --model)"
+    return f"{base} lists no models (GET /v1/models); load one in the server or pass --model"
+
+
 def run(base_url: str, model: str | None, harnesses: list[Harness], *, quick: bool = False,
-        need: int | None = None, api_key: str = "localready", overflow_max: int = 65536,
+        need: int | None = None, api_key: str = DEFAULT_API_KEY, overflow_max: int = 65536,
         progress: Callable[[str], None] = lambda _m: None) -> Report:
     client = Client(base_url, api_key=api_key)
     progress("discovering engine")
     reach = client.get("/v1/models")
     if reach.status == 0:  # no HTTP answer at all: say so, instead of blaming the model list
         raise RuntimeError(f"cannot reach {client.base}: {reach.error}")
+    if reach.status in (401, 403):  # every later probe would fail the same way and read as a broken server
+        refused = "; the key you gave was refused" if api_key != DEFAULT_API_KEY else ""
+        raise RuntimeError(f"{client.base} answered HTTP {reach.status} to GET /v1/models ({reach.error}): "
+                           f"it wants an API key{refused}; pass --api-key KEY")
     engine = discover(client, model)
     if model is None:
         if not engine.models:
-            raise RuntimeError(f"{base_url} lists no models (GET /v1/models); pass --model")
+            raise RuntimeError(_no_models(client.base, reach, engine.name))
     chosen: str = model or engine.models[0]
     rep = Report(base_url=client.base, model=chosen, engine=engine, harnesses=harnesses)
     rep.window, rep.window_source = engine.window, engine.window_source

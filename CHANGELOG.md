@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.2 (2026-12-16)
+
+A server that answers, but not with a model list, is now named for what it is. Found by pointing
+`check` at a stand-in for each real-world case; every one used to print "lists no models; pass --model".
+
+- HTTP 401/403 (vLLM `--api-key`, `llama-server --api-key`, a gateway): "answered HTTP 401 ... it wants an
+  API key; pass --api-key KEY" (and "the key you gave was refused" when one was given). Before, every probe
+  failed separately and read as a broken server.
+- A page that is not JSON (another dev server on port 8000 or 8080): "returned something that is not a
+  model list ('<html>...') : wrong port or URL?". HTTP 404 and other errors: "does not look like an
+  OpenAI-compatible model server", with the base-URL hint.
+- An Ollama with nothing pulled says `ollama pull <model>`.
+- `scan` and the no-URL form of `check`/`env`/`proxy` list a key-protected server on a default port
+  (labelled `HTTP 401, needs --api-key`) instead of "no model server found", prefer one that lists models,
+  and `--api-key` now reaches the scan (also new on `localready scan`).
+- `tests/test_odd_servers.py` (8 tests, 6 fail on 0.1.1); total 47 -> 55.
+
 ## 0.1.1 (2026-12-02)
 
 Awkward command-line values now end in one clear line instead of a traceback, a hang or a wrong verdict.

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 JSON = dict[str, Any]
+DEFAULT_API_KEY = "localready"  # sent when the user gives none; local servers ignore it
 
 
 @dataclass
@@ -42,7 +43,7 @@ class StreamReply:
 
 
 class Client:
-    def __init__(self, base_url: str, api_key: str = "localready", timeout: float = 600.0) -> None:
+    def __init__(self, base_url: str, api_key: str = DEFAULT_API_KEY, timeout: float = 600.0) -> None:
         self.base = base_url.rstrip("/")
         if self.base.endswith("/v1"):
             self.base = self.base[:-3]

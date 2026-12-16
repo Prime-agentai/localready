@@ -14,7 +14,7 @@ from typing import NoReturn
 
 from . import __version__
 from .check import Report, env_lines, run
-from .client import Client
+from .client import DEFAULT_API_KEY, Client
 from .harness import resolve
 from .proxy import Recorder, serve, summarize
 from .report import render
@@ -22,13 +22,19 @@ from .report import render
 DEFAULT_PORTS = (("ollama", 11434), ("llama.cpp", 8080), ("LM Studio", 1234), ("vLLM", 8000), ("MLX / other", 8081))
 
 
-def scan() -> list[tuple[str, str, list[str]]]:
-    """Find model servers on the usual local ports (1 s per port, GET /v1/models only)."""
+def scan(api_key: str = DEFAULT_API_KEY) -> list[tuple[str, str, list[str]]]:
+    """Find model servers on the usual local ports (1 s per port, GET /v1/models only).
+
+    A server that answers 401/403 is listed too (with no models, labelled), so a key-protected vLLM or
+    llama-server is not reported as "nothing running".
+    """
     found: list[tuple[str, str, list[str]]] = []
     for label, port in DEFAULT_PORTS:
         url = f"http://127.0.0.1:{port}"
-        r = Client(url).get("/v1/models", timeout=1.0)
-        if r.ok and isinstance(r.body, dict):
+        r = Client(url, api_key=api_key).get("/v1/models", timeout=1.0)
+        if r.status in (401, 403):
+            found.append((f"{label}; HTTP {r.status}, needs --api-key", url, []))
+        elif r.ok and isinstance(r.body, dict):
             data = r.body.get("data")
             ids = [str(m.get("id")) for m in data if isinstance(m, dict)] if isinstance(data, list) else []
             found.append((label, url, ids))
@@ -94,15 +100,15 @@ def _model_id(text: str) -> str:
     return text
 
 
-def _target(url: str | None) -> str:
+def _target(url: str | None, api_key: str = DEFAULT_API_KEY) -> str:
     if url:
         return url if "://" in url else f"http://{url}"
-    found = scan()
+    found = scan(api_key)
     if not found:
         ports = ", ".join(str(p) for _, p in DEFAULT_PORTS)
         raise SystemExit(f"localready: no model server answered GET /v1/models on 127.0.0.1 ports {ports}; "
                          "pass the URL, e.g. `localready check http://127.0.0.1:8080`")
-    label, base, ids = found[0]
+    label, base, ids = next((f for f in found if f[2]), found[0])  # prefer a server that listed models
     print(f"localready: found {label} at {base} ({len(ids)} model(s))", file=sys.stderr)
     return base
 
@@ -118,7 +124,7 @@ class ProgressPrinter:
 
 def cmd_check(a: argparse.Namespace) -> int:
     harnesses = resolve(a.harness)
-    rep = run(_target(a.url), a.model, harnesses, quick=a.quick, need=a.need, api_key=a.api_key,
+    rep = run(_target(a.url, a.api_key), a.model, harnesses, quick=a.quick, need=a.need, api_key=a.api_key,
               overflow_max=a.overflow_max,
               progress=ProgressPrinter(not a.json))
     if a.json:
@@ -138,15 +144,15 @@ def _print_env(rep: Report) -> None:
 
 def cmd_env(a: argparse.Namespace) -> int:
     harnesses = resolve(a.harness)
-    rep = run(_target(a.url), a.model, harnesses, quick=True, api_key=a.api_key)
+    rep = run(_target(a.url, a.api_key), a.model, harnesses, quick=True, api_key=a.api_key)
     for h in harnesses:
         for line in env_lines(rep, h):
             print(line)
     return 0
 
 
-def cmd_scan(_a: argparse.Namespace) -> int:
-    found = scan()
+def cmd_scan(a: argparse.Namespace) -> int:
+    found = scan(a.api_key)
     if not found:
         print("no model servers found on " + ", ".join(f"{n}:{p}" for n, p in DEFAULT_PORTS))
         return 1
@@ -208,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--harness", "-H", action="append", default=None,
                         help="claude-code, codex, openai-chat (opencode/aider/cline), or all; repeatable "
                              "(default: claude-code)")
-        sp.add_argument("--api-key", default="localready", help="key to send, if your server requires one")
+        sp.add_argument("--api-key", default=DEFAULT_API_KEY, help="key to send, if your server requires one")
 
     c = sub.add_parser("check", help="probe wire conformance, context window and speed; print verdict and setup")
     common(c)
@@ -226,6 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.set_defaults(func=cmd_env)
 
     s = sub.add_parser("scan", help="list model servers on the usual local ports")
+    s.add_argument("--api-key", default=DEFAULT_API_KEY, help="key to send, if your servers require one")
     s.set_defaults(func=cmd_scan)
 
     x = sub.add_parser("proxy", help="recording proxy: per-call tokens, cache reuse, prefix breaks, errors")
