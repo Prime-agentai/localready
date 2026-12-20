@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -114,12 +115,40 @@ class Client:
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             out.error = f"{type(e).__name__}: {getattr(e, 'reason', e)}"
         out.total_s = time.monotonic() - start
+        if out.error is None:
+            out.error = _stream_error(out.events)
         return out
 
 
 def as_dict(value: Any) -> dict[str, Any]:
     """``value`` if it is a dict, else an empty dict (for walking untrusted JSON)."""
     return value if isinstance(value, dict) else {}
+
+
+def _stream_error(events: list[tuple[str | None, Any]]) -> str | None:
+    """An error the server sent *inside* a 200 stream (llama.cpp, Ollama and Anthropic all do this)."""
+    for event, data in events:
+        if not isinstance(data, dict):
+            continue
+        if event == "error" or data.get("type") == "error" or (data.get("error") and "choices" not in data):
+            return "server sent an error inside the stream: " + error_message(data, json.dumps(data))
+    return None
+
+
+LOADING = re.compile(r"loading model|model is loading|is still loading|currently loading|model not ready|warming up",
+                     re.I)
+
+
+def still_loading(status: int, error: str | None) -> bool:
+    """True for the 503 a server answers while it loads the model (llama.cpp: "Loading model").
+
+    Other 503s (no free slot, overloaded) are not this: only the message says which it is."""
+    return status == 503 and bool(error and LOADING.search(error))
+
+
+LOADING_FIX = ("the server is up but still loading the model (it answers HTTP 503 until then): wait until it is "
+               "ready (llama.cpp: `curl <url>/health` returns 200; Ollama and LM Studio: the model shows as "
+               "loaded), then run localready again")
 
 
 def _parse(text: str) -> Any:

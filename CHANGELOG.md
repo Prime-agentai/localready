@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.3 (2026-12-20)
+
+A server that answers 200 and then fails, or that is still loading, no longer reads as a healthy one.
+Found by pointing `check` at stand-ins that cut the stream, finish it empty, or send an error event.
+
+- A stream that ends with no generated text and no end-of-stream marker (a crash or out-of-memory kill
+  mid-prefill, a dropped connection) is now `FAIL` in the first-request probe, with "read the server's own log".
+  Before it was a `WARN` about recall, plus a `Prefill speed: PASS` computed from the time to a reply that
+  never came (3,046,589 tokens/s on the stand-in).
+- A stream that finishes cleanly with no text is a `WARN` ("generated no text at all"). Neither case reports
+  speed or runs the prefix-cache probe, since there is no first token to time.
+- An `error` event inside a 200 stream (llama.cpp, Ollama and Anthropic all send these, e.g. out of KV cache)
+  is reported with the server's message instead of an "ok" stream with missing pieces.
+- HTTP 503 "Loading model" gets a fix (wait for it; `curl <url>/health` on llama.cpp) instead of a bare
+  `FAIL: Anthropic Messages endpoint`. A 503 with another message (no free slot) is not called loading.
+- `tests/test_stream_failures.py` (6 tests, 4 behavioural ones fail on 0.1.2); total 55 -> 61.
+
 ## 0.1.2 (2026-12-16)
 
 A server that answers, but not with a model list, is now named for what it is. Found by pointing

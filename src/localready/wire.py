@@ -13,7 +13,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from .client import Client, as_dict, StreamReply
+from .client import LOADING_FIX, Client, StreamReply, as_dict, still_loading
 from .engines import tools_fix
 from .load import parse_window
 from .model import EngineInfo, Finding, Status
@@ -116,7 +116,8 @@ def anthropic_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]
         return out
     if not basic.ok or not _starts_message(basic):
         out.append(Finding("anthropic.endpoint", "Anthropic Messages endpoint (/v1/messages)", Status.FAIL,
-                           f"HTTP {basic.status}: {basic.error or 'stream does not start with message_start'}"))
+                           f"HTTP {basic.status}: {basic.error or 'stream does not start with message_start'}",
+                           fix=LOADING_FIX if still_loading(basic.status, basic.error) else None))
         return out
     out.append(Finding("anthropic.endpoint", "Anthropic Messages endpoint (/v1/messages)", Status.PASS,
                        "streams an Anthropic message"))
@@ -334,7 +335,8 @@ def chat_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]:
     first = basic.events[0][1] if basic.events else None
     if not basic.ok or not isinstance(first, dict) or "choices" not in first:
         out.append(Finding("chat.endpoint", "OpenAI Chat endpoint (/v1/chat/completions)", Status.FAIL,
-                           f"HTTP {basic.status}: {basic.error or 'stream has no choices'}"))
+                           f"HTTP {basic.status}: {basic.error or 'stream has no choices'}",
+                           fix=LOADING_FIX if still_loading(basic.status, basic.error) else None))
         return out
     out.append(Finding("chat.endpoint", "OpenAI Chat endpoint (/v1/chat/completions)", Status.PASS,
                        "streams chat.completion.chunk"))
@@ -432,7 +434,8 @@ def responses_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]
     if not basic.ok or not isinstance(first, dict) or not str(first.get("type", "")).startswith("response."):
         out.append(Finding("responses.endpoint", "OpenAI Responses endpoint (/v1/responses)", Status.FAIL,
                            f"HTTP {basic.status}: {basic.error or 'stream does not start with a response.* event'}",
-                           fix="Codex needs /v1/responses: upgrade the server or put a Responses-compatible proxy in front"))
+                           fix=LOADING_FIX if still_loading(basic.status, basic.error) else
+                           "Codex needs /v1/responses: upgrade the server or put a Responses-compatible proxy in front"))
         return out
     out.append(Finding("responses.endpoint", "OpenAI Responses endpoint (/v1/responses)", Status.PASS,
                        f"streams {first.get('type')}"))

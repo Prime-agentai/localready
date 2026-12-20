@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .client import Client, StreamReply
+from .client import LOADING_FIX, Client, StreamReply, still_loading
 from .engines import window_fix
 from .model import EngineInfo, Finding, Speed, Status
 from .usage import Usage, usage_from_sse
@@ -178,9 +178,20 @@ def fit_probe(p: Prober, cal: Calibration, engine: EngineInfo, need: int, label:
         if s.status and s.status >= 400 and CONTEXT_ERROR.search(s.error or ""):
             return (Finding("context.fit", title, Status.FAIL, f"refused: {s.error}",
                             fix=window_fix(engine.name, 65536, p.model), data={"window": win}), None, prompt)
-        return Finding("context.fit", title, Status.FAIL, f"HTTP {s.status}: {s.error}"), None, prompt
+        return (Finding("context.fit", title, Status.FAIL, f"HTTP {s.status}: {s.error}",
+                        fix=LOADING_FIX if still_loading(s.status, s.error) else None), None, prompt)
     u = usage_of(s)
     answer = text_of(s)
+    if s.first_token_s is None:  # nothing was generated: no timing or recall to judge from
+        done = stream_finished(s)
+        how = (f"the stream ended after {len(s.events)} event(s) with no generated text and no end-of-stream "
+               "marker: the server most likely crashed, ran out of memory or dropped the connection while "
+               "processing the prompt" if not done else
+               "the server answered 200 and finished, but generated no text at all")
+        return (Finding("context.fit", title, Status.FAIL if not done else Status.WARN, how,
+                        fix="read the server's own log for the cause (out of memory on a long prompt is the usual "
+                            "one: lower the context window, the batch size or the model size)" if not done else None,
+                        data={"processed_tokens": u.input_tokens, "generated": False}), None, prompt)
     speed = _speed(s, u, need)
     expected = need
     if u.input_tokens is not None and cal.measured and u.input_tokens < 0.85 * expected:
@@ -204,6 +215,20 @@ def fit_probe(p: Prober, cal: Calibration, engine: EngineInfo, need: int, label:
                     f"all {u.input_tokens:,} tokens processed, but the model did not recall the code from the top "
                     f"(answered {answer[:60]!r}). The server is fine; this model loses track at this length.",
                     data=data), speed, prompt)
+
+
+def stream_finished(s: StreamReply) -> bool:
+    """Did the server end the stream properly ([DONE], message_stop, response.completed, a finish_reason)?"""
+    for _, d in s.events:
+        if d is None:
+            return True
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") in ("message_stop", "response.completed", "response.failed", "response.incomplete"):
+            return True
+        if any(isinstance(c, dict) and c.get("finish_reason") for c in d.get("choices") or []):
+            return True
+    return False
 
 
 def _speed(s: StreamReply, u: Usage, prompt_tokens: int) -> Speed:
