@@ -17,6 +17,9 @@ Behaviours (``Behaviour`` fields):
   drop_system_blocks  ignore list-form system prompts (a real bug class in proxies)
   reject_cache_control 400 when cache_control appears anywhere
   prefill_tps / decode_tps   simulated speed (sleep), 0 = instant
+  think_tokens        reasoning model: emit N thinking tokens before the answer; they count against
+                      max_tokens, so a small max_tokens ends the reply with stop_reason max_tokens
+                      before any text or tool call (Anthropic Messages wire)
   cache_prefix        simulate a prefix KV cache: only uncached tokens cost prefill time
   engine              "llama.cpp" | "ollama" | "vllm" | "lmstudio" | "unknown" (discovery endpoints)
 """
@@ -57,6 +60,7 @@ class Behaviour:
     prefill_tps: float = 0.0
     decode_tps: float = 0.0
     cache_prefix: bool = True
+    think_tokens: int = 0  # a reasoning model: this many thinking tokens come first and count against max_tokens
     engine: str = "llama.cpp"
     model: str = "fake-coder"
     requests: list[dict[str, Any]] = field(default_factory=list)
@@ -274,19 +278,28 @@ class _Handler(BaseHTTPRequestHandler):
         tool = _pick_tool(body["tools"]) if use_tool else None
         text = "" if use_tool else f.answer(visible, _last_user_text(body))
         out_tokens = 12 if use_tool else ntok(text)
-        f.sleep_decode(out_tokens)
+        think = f.b.think_tokens
+        budget = int(body.get("max_tokens") or 0)
+        ran_out = bool(think and budget and think >= budget)  # reasoning ate the whole max_tokens
+        if ran_out:
+            think, tool, text, out_tokens = budget, None, "", 0
+        thinking = "Let me think about what is being asked. " * (think // 8 + 1) if think else ""
+        stop = "max_tokens" if ran_out else "tool_use" if tool else "end_turn"
+        f.sleep_decode(out_tokens + think)
         tool_input = _example_input(tool) if tool else {}
-        usage = {"input_tokens": ptok - cached, "cache_read_input_tokens": cached, "output_tokens": out_tokens}
+        usage = {"input_tokens": ptok - cached, "cache_read_input_tokens": cached, "output_tokens": out_tokens + think}
         mid = "msg_" + uuid.uuid4().hex[:12]
         if not body.get("stream"):
             content: list[dict[str, Any]] = []
+            if thinking:
+                content.append({"type": "thinking", "thinking": thinking, "signature": "sig"})
             if tool:
                 content.append({"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:12],
                                 "name": tool["name"], "input": tool_input})
-            else:
+            elif not ran_out:
                 content.append({"type": "text", "text": text})
             return self._json(200, {"id": mid, "type": "message", "role": "assistant", "model": body.get("model"),
-                                    "content": content, "stop_reason": "tool_use" if tool else "end_turn",
+                                    "content": content, "stop_reason": stop,
                                     "stop_sequence": None, "usage": usage})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -300,26 +313,37 @@ class _Handler(BaseHTTPRequestHandler):
         ev("message_start", {"type": "message_start", "message": {
             "id": mid, "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
             "stop_reason": None, "usage": {**usage, "output_tokens": 0}}})
+        idx = 0
+        if thinking:
+            ev("content_block_start", {"type": "content_block_start", "index": idx,
+                                       "content_block": {"type": "thinking", "thinking": ""}})
+            for i in range(0, len(thinking), 40):
+                ev("content_block_delta", {"type": "content_block_delta", "index": idx,
+                                           "delta": {"type": "thinking_delta", "thinking": thinking[i:i + 40]}})
+            ev("content_block_delta", {"type": "content_block_delta", "index": idx,
+                                       "delta": {"type": "signature_delta", "signature": "sig"}})
+            ev("content_block_stop", {"type": "content_block_stop", "index": idx})
+            idx += 1
         if tool:
             if f.b.stream_tool_args != "missing_start":
-                ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {
+                ev("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {
                     "type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:12], "name": tool["name"], "input": {}}})
             js = json.dumps(tool_input)
             if f.b.stream_tool_args == "bad_json":
                 js = js[:-1] + ",}"
             for i in range(0, len(js), 5):
-                ev("content_block_delta", {"type": "content_block_delta", "index": 0,
+                ev("content_block_delta", {"type": "content_block_delta", "index": idx,
                                            "delta": {"type": "input_json_delta", "partial_json": js[i:i + 5]}})
-        else:
-            ev("content_block_start", {"type": "content_block_start", "index": 0,
+            ev("content_block_stop", {"type": "content_block_stop", "index": idx})
+        elif not ran_out:
+            ev("content_block_start", {"type": "content_block_start", "index": idx,
                                        "content_block": {"type": "text", "text": ""}})
             for i in range(0, len(text), 8):
-                ev("content_block_delta", {"type": "content_block_delta", "index": 0,
+                ev("content_block_delta", {"type": "content_block_delta", "index": idx,
                                            "delta": {"type": "text_delta", "text": text[i:i + 8]}})
-        ev("content_block_stop", {"type": "content_block_stop", "index": 0})
-        ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use" if tool else "end_turn",
-                                                                "stop_sequence": None},
-                             "usage": {"output_tokens": out_tokens}})
+            ev("content_block_stop", {"type": "content_block_stop", "index": idx})
+        ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                             "usage": {"output_tokens": out_tokens + think}})
         ev("message_stop", {"type": "message_stop"})
 
     # --- openai chat ----------------------------------------------------------------------
@@ -332,17 +356,26 @@ class _Handler(BaseHTTPRequestHandler):
         tool = _pick_tool(body["tools"])["function"] if use_tool else None
         text = "" if use_tool else f.answer(visible, _last_user_text(body))
         out_tokens = 12 if use_tool else ntok(text)
-        f.sleep_decode(out_tokens)
-        usage = {"prompt_tokens": ptok, "completion_tokens": out_tokens,
+        think = f.b.think_tokens
+        budget = int(body.get("max_tokens") or 0)
+        ran_out = bool(think and budget and think >= budget)
+        if ran_out:
+            think, tool, text, out_tokens = budget, None, "", 0
+        thinking = "Let me think about what is being asked. " * (think // 8 + 1) if think else ""
+        finish_text = "length" if ran_out else "stop"
+        f.sleep_decode(out_tokens + think)
+        usage = {"prompt_tokens": ptok, "completion_tokens": out_tokens + think,
                  "prompt_tokens_details": {"cached_tokens": cached}}
         if not body.get("stream"):
             msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+            if thinking:
+                msg["reasoning_content"] = thinking
             if tool:
                 msg["tool_calls"] = [{"id": "call_1", "type": "function", "function": {
                     "name": tool["name"], "arguments": json.dumps(_example_input({"input_schema": tool.get("parameters")}))}}]
             return self._json(200, {"id": "chatcmpl-1", "object": "chat.completion", "model": body.get("model"),
                                     "choices": [{"index": 0, "message": msg,
-                                                 "finish_reason": "tool_calls" if tool else "stop"}],
+                                                 "finish_reason": "tool_calls" if tool else finish_text}],
                                     "usage": usage})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -357,6 +390,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
             self.wfile.flush()
 
+        if thinking:
+            chunk({"role": "assistant", "content": None})
+            for i in range(0, len(thinking), 40):
+                chunk({"reasoning_content": thinking[i:i + 40]})
         if tool:
             args = json.dumps(_example_input({"input_schema": tool.get("parameters")}))
             if f.b.stream_tool_args == "bad_json":
@@ -372,7 +409,7 @@ class _Handler(BaseHTTPRequestHandler):
             chunk({"role": "assistant", "content": ""})
             for i in range(0, len(text), 8):
                 chunk({"content": text[i:i + 8]})
-            chunk({}, "stop", True)
+            chunk({}, finish_text, True)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 

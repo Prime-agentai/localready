@@ -125,6 +125,55 @@ def as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+LENGTH_STOPS = ("max_tokens", "length", "max_output_tokens")
+
+
+def cut_by_length(s: StreamReply) -> bool:
+    """Did the reply end because it hit the output-token limit (Anthropic ``stop_reason: max_tokens``,
+    chat ``finish_reason: length``, Responses ``response.incomplete`` for ``max_output_tokens``)?"""
+    for _, d in s.events:
+        if not isinstance(d, dict):
+            continue
+        if as_dict(d.get("delta")).get("stop_reason") in LENGTH_STOPS:
+            return True
+        if any(isinstance(c, dict) and c.get("finish_reason") == "length" for c in d.get("choices") or []):
+            return True
+        if d.get("type") == "response.incomplete":
+            reason = as_dict(as_dict(d.get("response")).get("incomplete_details")).get("reason")
+            if reason in (None, *LENGTH_STOPS):
+                return True
+    return False
+
+
+def reply_cut_by_length(body: Any) -> bool:
+    """The same question for a non-streamed reply body."""
+    if not isinstance(body, dict):
+        return False
+    if body.get("stop_reason") in LENGTH_STOPS:
+        return True
+    if any(isinstance(c, dict) and c.get("finish_reason") == "length" for c in body.get("choices") or []):
+        return True
+    return body.get("status") == "incomplete" and as_dict(body.get("incomplete_details")).get("reason") in (
+        None, *LENGTH_STOPS)
+
+
+def reasoned(s: StreamReply) -> bool:
+    """Did the stream carry reasoning (thinking blocks, ``reasoning_content``, reasoning summaries)?"""
+    for _, d in s.events:
+        if not isinstance(d, dict):
+            continue
+        if as_dict(d.get("delta")).get("type") == "thinking_delta" or as_dict(d.get("content_block")).get("type") in (
+                "thinking", "redacted_thinking"):
+            return True
+        if str(d.get("type", "")).startswith("response.reasoning"):
+            return True
+        for c in d.get("choices") or []:
+            dl = as_dict(c.get("delta")) if isinstance(c, dict) else {}
+            if dl.get("reasoning_content") or dl.get("reasoning"):
+                return True
+    return False
+
+
 def _stream_error(events: list[tuple[str | None, Any]]) -> str | None:
     """An error the server sent *inside* a 200 stream (llama.cpp, Ollama and Anthropic all do this)."""
     for event, data in events:

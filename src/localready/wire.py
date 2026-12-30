@@ -13,7 +13,8 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from .client import LOADING_FIX, Client, StreamReply, as_dict, still_loading
+from .client import (LOADING_FIX, Client, Reply, StreamReply, as_dict, cut_by_length, reasoned,
+                     reply_cut_by_length, still_loading)
 from .engines import tools_fix
 from .load import parse_window
 from .model import EngineInfo, Finding, Status
@@ -124,7 +125,7 @@ def anthropic_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]
     out.append(_claude_code_shape(c, model))
     out.append(_output_budget(c, model, engine))
     out.extend(_anthropic_stream_tool(c, model, engine))
-    out.append(_anthropic_roundtrip(c, model))
+    out.append(_anthropic_roundtrip(c, model, engine))
     ct = c.post("/v1/messages/count_tokens", {"model": model, "messages": [{"role": "user", "content": "hello"}]},
                 timeout=30)
     if ct.ok and isinstance(ct.body, dict) and isinstance(ct.body.get("input_tokens"), int):
@@ -146,6 +147,66 @@ def _no_messages_fix(engine: EngineInfo) -> str:
 
 def _anthropic_message_ok(body: Any) -> bool:
     return isinstance(body, dict) and body.get("type") == "message" and isinstance(body.get("content"), list)
+
+
+# A reasoning model spends part of max_tokens thinking. The probes ask for 1024, far below the
+# 32000 Claude Code sends, so a reply cut at the limit says nothing about the server or the model:
+# ask again with room, and only blame reasoning if it still does not finish.
+ROOM = 8192
+
+
+def thinking_fix(engine: str) -> str:
+    return {
+        "llama.cpp": "start llama-server with --reasoning off (or a non-thinking model) so replies are not spent "
+                     "thinking before the tool call",
+        "ollama": "run a non-thinking model, or turn thinking off for it (`think: false`)",
+        "lmstudio": "load a non-thinking model or turn its reasoning off",
+        "vllm": "serve with the model's non-thinking chat template (e.g. chat_template_kwargs enable_thinking=false)",
+    }.get(engine, "turn the model's thinking off at the server, or use a non-thinking model")
+
+
+def _stream_with_room(c: Client, path: str, body: JSON, key: str) -> tuple[StreamReply, bool]:
+    """Stream ``body``; if the reply was cut at the output limit, stream it again with ROOM tokens."""
+    s = c.stream(path, body)
+    if s.ok and cut_by_length(s) and int(body.get(key) or 0) < ROOM:
+        return c.stream(path, {**body, key: ROOM}), True
+    return s, False
+
+
+def _post_with_room(c: Client, path: str, body: JSON, key: str) -> tuple[Reply, bool]:
+    r = c.post(path, body)
+    if r.ok and reply_cut_by_length(r.body) and int(body.get(key) or 0) < ROOM:
+        return c.post(path, {**body, key: ROOM}), True
+    return r, False
+
+
+def _room_note(retried: bool, asked: int) -> str:
+    return f" (the model reasoned past max_tokens {asked:,} first; it finished with {ROOM:,})" if retried else ""
+
+
+def _body_reasoned(body: Any) -> bool:
+    """Does a non-streamed reply carry reasoning (a thinking block, reasoning_content, a reasoning item)?"""
+    if not isinstance(body, dict):
+        return False
+    if any(isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking") for b in body.get("content") or []):
+        return True
+    if any(isinstance(i, dict) and i.get("type") == "reasoning" for i in body.get("output") or []):
+        return True
+    for ch in body.get("choices") or []:
+        msg = as_dict(as_dict(ch).get("message"))
+        if msg.get("reasoning_content") or msg.get("reasoning"):
+            return True
+    return False
+
+
+def _cut_finding(key: str, title: str, what: str, engine: EngineInfo, thinking: bool) -> Finding:
+    why = ("the model kept reasoning" if thinking else "the reply never finished")
+    return Finding(key, title, Status.WARN,
+                   f"{what} stopped at max_tokens {ROOM:,}: {why}, so no answer arrived. The wire is not the "
+                   "problem; Claude Code asks for up to 32000 tokens, but a model that thinks this long makes "
+                   "every agent turn slow",
+                   fix=thinking_fix(engine.name) if thinking else None,
+                   data={"cut_by_length": True, "max_tokens": ROOM})
 
 
 def _starts_message(s: StreamReply) -> bool:
@@ -270,11 +331,16 @@ def _anthropic_stream_tool(c: Client, model: str, engine: EngineInfo) -> list[Fi
     tool = {"name": TOOL_NAME, "description": TOOL_DESC, "input_schema": TOOL_SCHEMA}
     base: JSON = {"model": model, "max_tokens": 1024, "tools": [tool],
                   "messages": [{"role": "user", "content": ASK_TOOL}]}
-    forced = c.stream("/v1/messages", {**base, "tool_choice": {"type": "tool", "name": TOOL_NAME}})
+    forced, retried = _stream_with_room(c, "/v1/messages", {**base, "tool_choice": {"type": "tool", "name": TOOL_NAME}},
+                                        "max_tokens")
     used_forcing = forced.ok
-    s = forced if forced.ok else c.stream("/v1/messages", base)
+    s = forced
+    if not forced.ok:
+        s, retried = _stream_with_room(c, "/v1/messages", base, "max_tokens")
     if not s.ok:
         return [Finding("anthropic.stream_tool", title, Status.FAIL, f"HTTP {s.status}: {s.error}")]
+    if cut_by_length(s):
+        return [_cut_finding("anthropic.stream_tool", title, "the tool-call reply", engine, reasoned(s))]
     problems, tools = validate_anthropic_stream(s)
     if problems:
         return [Finding("anthropic.stream_tool", title, Status.FAIL, "; ".join(problems[:4]),
@@ -288,11 +354,12 @@ def _anthropic_stream_tool(c: Client, model: str, engine: EngineInfo) -> list[Fi
     args = tools[0].get("input")
     ok_args = isinstance(args, dict) and "ticket_id" in args
     note = "" if used_forcing else " (tool_choice not supported; the model chose the tool on its own)"
+    note += _room_note(retried, 1024)
     return [Finding("anthropic.stream_tool", title, Status.PASS if ok_args else Status.WARN,
                     f"{len(s.events)} events, tool_use {tools[0].get('name')}({json.dumps(args)}){note}")]
 
 
-def _anthropic_roundtrip(c: Client, model: str) -> Finding:
+def _anthropic_roundtrip(c: Client, model: str, engine: EngineInfo) -> Finding:
     title = "Tool result reaches the model (tool_use -> tool_result)"
     tool = {"name": TOOL_NAME, "description": TOOL_DESC, "input_schema": TOOL_SCHEMA}
     body: JSON = {"model": model, "max_tokens": 1024, "tools": [tool], "messages": [
@@ -303,12 +370,14 @@ def _anthropic_roundtrip(c: Client, model: str) -> Finding:
                                       "content": f"Ticket 42 status code: {CODE}"},
                                      {"type": "text", "text": ASK_RESULT}]},
     ]}
-    r = c.post("/v1/messages", body)
+    r, retried = _post_with_room(c, "/v1/messages", body, "max_tokens")
     if not r.ok:
         return Finding("anthropic.roundtrip", title, Status.FAIL, f"HTTP {r.status}: {r.error}")
     text = _anthropic_text(r.body)
     if CODE in text:
-        return Finding("anthropic.roundtrip", title, Status.PASS, f"model quoted {CODE}")
+        return Finding("anthropic.roundtrip", title, Status.PASS, f"model quoted {CODE}{_room_note(retried, 1024)}")
+    if reply_cut_by_length(r.body):
+        return _cut_finding("anthropic.roundtrip", title, "the reply", engine, _body_reasoned(r.body))
     return Finding("anthropic.roundtrip", title, Status.WARN,
                    f"model did not quote the tool result {CODE} (got {text[:80]!r}); wire accepted it, "
                    "so this is the model, not the server")
@@ -342,13 +411,17 @@ def chat_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]:
                        "streams chat.completion.chunk"))
     base: JSON = {"model": model, "max_tokens": 1024, "tools": [_chat_tool()],
                   "messages": [{"role": "user", "content": ASK_TOOL}]}
-    forced = c.stream("/v1/chat/completions", {**base, "tool_choice": {"type": "function",
-                                                                         "function": {"name": TOOL_NAME}}})
+    forced, retried = _stream_with_room(c, "/v1/chat/completions", {**base, "tool_choice": {
+        "type": "function", "function": {"name": TOOL_NAME}}}, "max_tokens")
     used_forcing = forced.ok
-    s = forced if forced.ok else c.stream("/v1/chat/completions", base)
+    s = forced
+    if not forced.ok:
+        s, retried = _stream_with_room(c, "/v1/chat/completions", base, "max_tokens")
     title = "Streaming tool call (tool_calls deltas assemble)"
     if not s.ok:
         out.append(Finding("chat.stream_tool", title, Status.FAIL, f"HTTP {s.status}: {s.error}"))
+    elif cut_by_length(s):
+        out.append(_cut_finding("chat.stream_tool", title, "the tool-call reply", engine, reasoned(s)))
     else:
         problems, calls = validate_chat_stream(s)
         if problems:
@@ -359,7 +432,7 @@ def chat_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]:
                                fix=tools_fix(engine.name, model) if used_forcing else None))
         else:
             out.append(Finding("chat.stream_tool", title, Status.PASS,
-                               f"{calls[0]['name']}({json.dumps(calls[0]['arguments'])})"))
+                               f"{calls[0]['name']}({json.dumps(calls[0]['arguments'])}){_room_note(retried, 1024)}"))
     body: JSON = {"model": model, "max_tokens": 1024, "tools": [_chat_tool()], "messages": [
         {"role": "user", "content": ASK_TOOL},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "call_probe1", "type": "function", "function": {
@@ -367,15 +440,18 @@ def chat_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]:
         {"role": "tool", "tool_call_id": "call_probe1", "content": f"Ticket 42 status code: {CODE}"},
         {"role": "user", "content": ASK_RESULT},
     ]}
-    r = c.post("/v1/chat/completions", body)
+    r, retried = _post_with_room(c, "/v1/chat/completions", body, "max_tokens")
     title = "Tool result reaches the model (tool_calls -> role:tool)"
     if not r.ok:
         out.append(Finding("chat.roundtrip", title, Status.FAIL, f"HTTP {r.status}: {r.error}"))
     else:
         text = _chat_text(r.body)
-        out.append(Finding("chat.roundtrip", title, Status.PASS if CODE in text else Status.WARN,
-                           f"model quoted {CODE}" if CODE in text else
-                           f"model did not quote {CODE} (got {text[:80]!r}); the model, not the server"))
+        if CODE not in text and reply_cut_by_length(r.body):
+            out.append(_cut_finding("chat.roundtrip", title, "the reply", engine, _body_reasoned(r.body)))
+        else:
+            out.append(Finding("chat.roundtrip", title, Status.PASS if CODE in text else Status.WARN,
+                               f"model quoted {CODE}{_room_note(retried, 1024)}" if CODE in text else
+                               f"model did not quote {CODE} (got {text[:80]!r}); the model, not the server"))
     return out
 
 
@@ -440,12 +516,17 @@ def responses_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]
     out.append(Finding("responses.endpoint", "OpenAI Responses endpoint (/v1/responses)", Status.PASS,
                        f"streams {first.get('type')}"))
     base: JSON = {"model": model, "max_output_tokens": 1024, "tools": [_resp_tool()], "input": ASK_TOOL}
-    forced = c.stream("/v1/responses", {**base, "tool_choice": {"type": "function", "name": TOOL_NAME}})
+    forced, retried = _stream_with_room(c, "/v1/responses", {**base, "tool_choice": {
+        "type": "function", "name": TOOL_NAME}}, "max_output_tokens")
     used_forcing = forced.ok
-    s = forced if forced.ok else c.stream("/v1/responses", base)
+    s = forced
+    if not forced.ok:
+        s, retried = _stream_with_room(c, "/v1/responses", base, "max_output_tokens")
     title = "Streaming function call (response.* events)"
     if not s.ok:
         out.append(Finding("responses.stream_tool", title, Status.FAIL, f"HTTP {s.status}: {s.error}"))
+    elif cut_by_length(s):
+        out.append(_cut_finding("responses.stream_tool", title, "the function-call reply", engine, reasoned(s)))
     else:
         problems, calls = validate_responses_stream(s)
         if problems:
@@ -455,22 +536,25 @@ def responses_probes(c: Client, model: str, engine: EngineInfo) -> list[Finding]
                                "no function_call streamed", fix=tools_fix(engine.name, model) if used_forcing else None))
         else:
             out.append(Finding("responses.stream_tool", title, Status.PASS,
-                               f"{calls[0]['name']}({json.dumps(calls[0]['arguments'])})"))
+                               f"{calls[0]['name']}({json.dumps(calls[0]['arguments'])}){_room_note(retried, 1024)}"))
     body: JSON = {"model": model, "max_output_tokens": 1024, "tools": [_resp_tool()], "input": [
         {"role": "user", "content": ASK_TOOL},
         {"type": "function_call", "call_id": "call_probe1", "name": TOOL_NAME, "arguments": json.dumps({"ticket_id": 42})},
         {"type": "function_call_output", "call_id": "call_probe1", "output": f"Ticket 42 status code: {CODE}"},
         {"role": "user", "content": ASK_RESULT},
     ]}
-    r = c.post("/v1/responses", body)
+    r, retried = _post_with_room(c, "/v1/responses", body, "max_output_tokens")
     title = "Tool result reaches the model (function_call_output)"
     if not r.ok:
         out.append(Finding("responses.roundtrip", title, Status.FAIL, f"HTTP {r.status}: {r.error}"))
     else:
         text = _responses_text(r.body)
-        out.append(Finding("responses.roundtrip", title, Status.PASS if CODE in text else Status.WARN,
-                           f"model quoted {CODE}" if CODE in text else
-                           f"model did not quote {CODE} (got {text[:80]!r}); the model, not the server"))
+        if CODE not in text and reply_cut_by_length(r.body):
+            out.append(_cut_finding("responses.roundtrip", title, "the reply", engine, _body_reasoned(r.body)))
+        else:
+            out.append(Finding("responses.roundtrip", title, Status.PASS if CODE in text else Status.WARN,
+                               f"model quoted {CODE}{_room_note(retried, 1024)}" if CODE in text else
+                               f"model did not quote {CODE} (got {text[:80]!r}); the model, not the server"))
     return out
 
 

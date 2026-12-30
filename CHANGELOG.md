@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.4 (2026-12-30)
+
+A reasoning model that thinks past the probe's token limit no longer reads as a broken server or chat
+template. Found by adding a thinking stand-in to the fake engine (`think_tokens=N`, Anthropic and chat
+streams): with 5,000 thinking tokens the forced tool call came back as
+`FAIL: tool_choice forced the tool but the server streamed no tool_use block` with the fix
+"run llama-server with --jinja", and the round trip as "the model did not quote the tool result (got '')".
+
+- Tool-call and tool-result probes ask for `max_tokens` 1024 (Claude Code asks for up to 32000). When a reply
+  ends at the output limit (`stop_reason: max_tokens`, `finish_reason: length`, `response.incomplete`) they ask
+  again with 8,192 and pass with a note ("the model reasoned past max_tokens 1,024 first").
+- If 8,192 is still not enough, the finding is a `WARN` that says the model kept reasoning and prints how to turn
+  thinking off per engine. It is never a wire `FAIL` and never points at `--jinja`.
+- The first-request probe (128 tokens) used to say "the server is fine; this model loses track at this length" when
+  the reply was simply cut mid-thought. It now says recall was not judged, and why.
+- `tests/test_reasoning.py` (8 tests; the 3 behavioural ones fail on 0.1.3); total 61 -> 69.
+- Not covered: the Responses stream has the same retry but no thinking stand-in, only unit tests of the detection.
+
 ## 0.1.3 (2026-12-20)
 
 A server that answers 200 and then fails, or that is still loading, no longer reads as a healthy one.

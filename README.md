@@ -101,6 +101,7 @@ the reason most "local Claude Code is unusable" threads exist.
 | 400 on a field you never set | server rejects part of Claude Code's real request (`thinking: adaptive`, `context_management`, a `role:"system"` message, `cache_control`...) | `anthropic.claude_code_shape` names the field | per field |
 | Tools never run, or run with garbage | broken SSE grammar or tool-argument deltas that do not assemble into JSON | `*.stream_tool` | the engine's tool parser / template flag |
 | Tool output ignored | the model, not the server (the wire carried it) | `*.roundtrip` (WARN, not FAIL) | choose another model |
+| Every turn is slow and the replies start with pages of thinking | a reasoning model spends `max_tokens` before the tool call; a probe cut at its limit is retried with 8,192 and only then called out | `*.stream_tool`, `*.roundtrip` (WARN, never a wire FAIL) | turn thinking off (`--reasoning off` on llama.cpp) |
 | Minutes per turn | agent-sized prefill speed; prefix cache missing | `speed.prefill`, `speed.cache` | numbers, not adjectives |
 
 Model faults are **WARN** and wire faults are **FAIL**, because the fixes are completely different.
@@ -207,6 +208,10 @@ vLLM's prompt + `max_tokens` budget). Engine-specific claims we did not measure 
 
 - The full check costs one real prefill of the agent's first-request size. On a slow CPU that is minutes (330 s above). `--quick` skips it.
 - Recall at depth depends on the model. A miss with all tokens processed is a model WARN, not a server FAIL.
+- The first-request probe asks for 128 tokens. A reasoning model that is still thinking at that point gives a WARN
+  saying recall was not judged; run it against a non-thinking setup (or with the model's thinking off) for a verdict.
+- Reasoning handling is tested on the Anthropic and chat streams against a stand-in that thinks; the Responses
+  dialect has the same logic but only unit-level tests, and no real reasoning model has been run through it yet.
 - Codex and OpenAI-chat agents are checked at the wire level; their first-request sizes are not measured yet (`--need` sets the size, `localready proxy` measures it).
 - Ollama, LM Studio and vLLM were not run live for this release. Their detection and fixes are built from their docs and tested against fakes.
 

@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .client import LOADING_FIX, Client, StreamReply, still_loading
+from .client import LOADING_FIX, Client, StreamReply, cut_by_length, reasoned, still_loading
 from .engines import window_fix
 from .model import EngineInfo, Finding, Speed, Status
 from .usage import Usage, usage_from_sse
@@ -206,6 +206,13 @@ def fit_probe(p: Prober, cal: Calibration, engine: EngineInfo, need: int, label:
     if seen:
         return Finding("context.fit", title, Status.PASS,
                        f"processed {u.input_tokens or '?'} tokens; model recalled the code from the top", data=data), speed, prompt
+    if cut_by_length(s):  # the 128-token probe ended mid-thought: recall could not be judged either way
+        return (Finding("context.fit", title, Status.WARN,
+                        f"the prompt was processed ({u.input_tokens or '?'} tokens) but the reply was cut at "
+                        "max_tokens 128 before the model named the code, so recall is not judged. "
+                        + ("The model is a reasoning model: it spends its first tokens thinking. " if reasoned(s)
+                           else "") + "The server is fine; this probe is inconclusive, not a failure.",
+                        data={**data, "cut_by_length": True}), speed, prompt)
     if u.input_tokens is None:
         return (Finding("context.fit", title, Status.WARN,
                         f"server reported no token usage and the model did not recall the code from the top "
